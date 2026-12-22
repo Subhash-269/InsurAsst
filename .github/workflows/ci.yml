@@ -5,9 +5,10 @@
 #            Make "CI / eval" a required status check in the branch protection rule for main to block merges.
 #   bias   - on demand (Actions > CI > Run workflow): the counterfactual consistency test, reported, not gated.
 #
-# Needs: repository secret GEMINI_API_KEY, and repository variables POLICY_URL_ALLSTATE / POLICY_URL_MA pointing at
-# the exact sample-policy files (checked against eval/policies.json). Without the key (e.g. pull requests from
-# forks) the eval is skipped with a warning; without the policy URLs it fails, because it cannot be run.
+# Needs the repository secret GEMINI_API_KEY. The two sample policies are committed under insuranceasst/data/ and
+# checked against the SHA-256 in eval/policies.json. Without the key the eval job FAILS on pull requests from this
+# repository and on manual runs (a gate that skips is not a gate); only pull requests from forks, which GitHub
+# never gives secrets, are skipped with a warning.
 name: CI
 
 on:
@@ -37,8 +38,8 @@ jobs:
       run:
         working-directory: insuranceasst
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v6
         with:
           python-version: "3.11"
       - name: Grader and scenario-file tests
@@ -61,27 +62,31 @@ jobs:
       run:
         working-directory: insuranceasst
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
         with:
           fetch-depth: 0
       - name: Decide whether to run
         id: decide
         run: |
           if [ -z "$LLM_API_KEY" ]; then
-            echo "::warning::GEMINI_API_KEY is not available (fork pull request or secret not set); evaluation skipped."
-            echo "run=false" >> "$GITHUB_OUTPUT"; exit 0
+            if [ "${{ github.event_name }}" = "pull_request" ] && [ "${{ github.event.pull_request.head.repo.full_name }}" != "${{ github.repository }}" ]; then
+              echo "::warning::Pull request from a fork: GitHub gives it no secrets, so the evaluation is skipped. To run it, a maintainer pushes the branch to this repository."
+              echo "run=false" >> "$GITHUB_OUTPUT"; exit 0
+            fi
+            echo "::error::GEMINI_API_KEY is not set (Settings > Secrets and variables > Actions). The evaluation gate cannot run, so this check fails."
+            exit 1
           fi
           if [ "${{ github.event_name }}" = "workflow_dispatch" ] || ${{ contains(github.event.pull_request.labels.*.name, 'eval') }}; then
             echo "run=true" >> "$GITHUB_OUTPUT"; exit 0
           fi
           changed=$(git diff --name-only "origin/${{ github.base_ref }}...HEAD")
-          if echo "$changed" | grep -qE '^(requirements\.txt|insuranceasst/(backend/|eval/|chat/grading\.py|chat/management/commands/(evaluate|build_index)\.py|insuranceasst/settings\.py))'; then
+          if echo "$changed" | grep -qE '^(requirements\.txt|\.github/workflows/|insuranceasst/(backend/|eval/|data/[^/]+\.pdf|chat/grading\.py|chat/management/commands/(evaluate|build_index)\.py|insuranceasst/settings\.py))'; then
             echo "run=true" >> "$GITHUB_OUTPUT"
           else
             echo "No RAG, prompt, scenario or dependency changes; evaluation not needed. Add the 'eval' label to force it."
             echo "run=false" >> "$GITHUB_OUTPUT"
           fi
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@v6
         if: steps.decide.outputs.run == 'true'
         with:
           python-version: "3.11"
@@ -110,7 +115,7 @@ jobs:
             [ -f "$f" ] && { head -n 40 "$f"; echo; } >> "$GITHUB_STEP_SUMMARY"
           done
           true
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v6
         if: always() && steps.decide.outputs.run == 'true'
         with:
           name: eval-results
