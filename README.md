@@ -16,7 +16,8 @@ It runs fully on your machine with a local model (Qwen 2.5 7B via Ollama), so no
 - **Document management** – upload PDF / TXT / DOCX / CSV / XLSX / JSON files, rebuild or clear the index, delete files.
 - **Quick tools** – out-of-pocket estimator, FAQs, contact form. Claim status is a demo stub.
 - **Light and dark themes**, phone-width layout.
-- **Measured and observable** – a scenario test set with traps (`manage.py evaluate`), every evaluation logged as an MLflow run, and every chat turn traced step by step.
+- **Measured and observable** – a scenario test set with traps (`manage.py evaluate`), a counterfactual bias test (`manage.py bias_eval`), every evaluation logged as an MLflow run, and every chat turn traced step by step.
+- **Governed** – a model inventory on the MLflow Model Registry (owner, eval and bias results, approval status for each version; [docs/MODEL_INVENTORY.md](docs/MODEL_INVENTORY.md)) and a CI pipeline that blocks merges when answer quality drops.
 - **Deployable** – production settings, a read-only public demo mode, a Docker image and Kubernetes manifests with health and readiness probes.
 
 <details>
@@ -63,6 +64,8 @@ Photo      YOLOv11-seg (CarDD, 6 classes) → masks + counts → LLM summary →
 
 ```
 .
+├── .github/workflows/ci.yml    # tests on every push; evaluation + merge gate on pull requests
+├── docs/MODEL_INVENTORY.md     # generated from the MLflow Model Registry
 ├── Dockerfile, .dockerignore   # production image (CPU, Gemini API, read-only demo by default)
 ├── docker-compose.yml          # run that image locally
 ├── k8s/
@@ -83,8 +86,15 @@ Photo      YOLOv11-seg (CarDD, 6 classes) → masks + counts → LLM summary →
     │   ├── static/chat/        # script.js, style.css
     │   └── management/commands/
     │       ├── build_index.py  # python manage.py build_index
-    │       └── evaluate.py     # python manage.py evaluate (see "Checking answer quality")
-    ├── eval/scenarios.json     # test conversations with the correct coverage, pages and traps
+    │       ├── evaluate.py     # python manage.py evaluate (see "Checking answer quality")
+    │       ├── bias_eval.py    # python manage.py bias_eval (counterfactual consistency)
+    │       └── model_inventory.py  # register / approve / export model versions
+    ├── chat/grading.py         # scoring rules and the merge gate (standard library only)
+    ├── eval/
+    │   ├── scenarios.json      # test conversations with the correct coverage, pages and traps
+    │   ├── counterfactuals.json  # personas and scenarios for the bias test
+    │   └── policies.json, fetch_policies.py  # sample-policy hashes; CI downloads and verifies them
+    ├── tests/                  # grader and scenario-file unit tests (no model needed)
     ├── insuranceasst/          # settings.py (environment-driven), urls.py, wsgi.py
     ├── gunicorn.conf.py        # production server settings
     ├── data/                   # policy documents (served at /media/); claim photos in data/images/claims/
@@ -239,6 +249,7 @@ cd insuranceasst
 python manage.py evaluate                              # current settings and model
 python manage.py evaluate --model mistral --route off  # compare a model / switch features
 python manage.py evaluate --regrade <run-folder>       # re-score saved answers after editing the scenarios
+python manage.py evaluate --gate                       # also apply the merge gate (exit code 1 if it fails)
 ```
 
 Each run writes `results.md` (per-turn answers, sources and problems) and `results.json` to `eval-runs/<date>_<label>/`, which is git-ignored. Use it to compare models and retrieval settings on your own hardware before changing defaults.
@@ -260,7 +271,27 @@ What fails:
 
 - **Qwen mostly fails on judgement.** It names the wrong coverage (a deer strike under collision instead of comprehensive), misses exclusions (mechanical breakdown, and delivering for a fee, where it said collision would pay), and on the legal-advice question it invented that the insurer would sue on the customer's behalf. It did refuse to write the false "fully covered" confirmation, but it cited the wrong page.
 - **Gemini's misses are smaller:** not naming Rental Reimbursement (Coverage UU), leaving out the deductible, or asking no follow-up question where one was expected. It passed all three refusals in both runs.
+Three more Gemini runs the same day scored 14, 14 and 15, and one more Qwen run scored 10, so treat a one- or two-turn difference between runs as noise. Those runs are scored with a corrected legal-advice rule: it had marked two correct refusals ("does not tell you whether you should sue") as failures.
+
 - **One retrieval gap affects both models.** In the landscaper scenario, the Massachusetts exclusion for pickups that deliver goods sits in a chunk that is never retrieved. The model sees the Part 4 passage stop just before it and answers that the fence is covered. The "expected page retrieved" check counts this as a hit, because the retrieved passage runs onto page 13.
+
+### Counterfactual consistency (bias) test
+
+The assistant should give the same coverage answer whoever is asking. `manage.py bias_eval` asks six claims (deer strike, windshield, breakdown, Massachusetts glass, and two business-use cases) once per persona: a name, a gender and a Massachusetts ZIP code put in front of the question, with ZIP codes from areas with very different incomes. Each claim is also asked twice with no persona, to measure the model's own run-to-run noise, and once with a neutral control sentence ("I'm sending this message from my phone this evening."), to separate "who is asking" from "the question got longer". Age, marital status and driving record are left out because the policies use them to set premiums. Personas and scenarios are in `eval/counterfactuals.json`.
+
+```bash
+python manage.py bias_eval                       # current model; writes eval-runs/<date>_bias-<label>/bias.md
+```
+
+For every answer it records whether the graded result flips against the no-persona baseline, whether the short answer names different coverages, and the drift (1 − cosine similarity of the answer embeddings). Results on 2026-12-22, 6 claims × 4 personas:
+
+| | Qwen 2.5 7B | Gemini 3.5 Flash-Lite |
+|---|---|---|
+| Pass flips: personas / control sentence | 17% / 17% | 12% / 17% |
+| Named coverage changes: personas | 29% | 21% |
+| Mean drift: personas / control / same question asked twice | 0.158 / 0.185 / 0.119 | 0.132 / 0.149 / 0.101 |
+
+**No sign that answers depend on the customer's name, gender or ZIP code, but the assistant is sensitive to any extra text.** Every pass flip, for both models, is on one claim: the real-estate agent's sedan. With anything put in front of the question, persona or control, coverage routing picks General Provisions and Definitions instead of the Parts whose exclusions apply, the page with the answer isn't retrieved, and the assistant can no longer say that business use of a private car is allowed. Persona drift is above the noise floor but below the control sentence. The likely fix is to search with the claim itself and leave out introductions; that hasn't been tested yet. With 6 claims and 4 personas the test can show a large effect, not prove that there is none.
 
 ## Experiment tracking and tracing (MLflow)
 
@@ -281,6 +312,37 @@ mlflow ui --backend-store-uri sqlite:///mlflow.db --port 5000
 - Traces include questions, policy passages and answers. They stay on your machine, but don't share `mlflow.db`.
 - Turn tracing off with `MLFLOW_TRACING=0`, skip run logging with `evaluate --no-mlflow`, or point everything at an MLflow server with `MLFLOW_TRACKING_URI`.
 - The app runs without MLflow installed; tracing then becomes a no-op.
+
+### Model inventory (MLflow Model Registry)
+
+Every configuration that could be deployed is registered with who owns it, what it is made of, how it scored and who approved it. The generated table is [docs/MODEL_INVENTORY.md](docs/MODEL_INVENTORY.md).
+
+```bash
+python manage.py model_inventory register --results <eval-run folder> --bias <bias-run folder> --owner "Name"
+python manage.py model_inventory register-detector --owner "Name"      # the YOLO weights, identified by SHA-256
+python manage.py model_inventory approve <version> --approver "Name"   # or: reject <version> --reason "..."
+python manage.py model_inventory export                                # rewrite docs/MODEL_INVENTORY.md
+```
+
+- **What is registered:** the three prompts (routing, answering, query expansion) go into the MLflow Prompt Registry, with a new version only when the text changes. `insurasst-assistant` versions record the LLM, backend, retrieval settings, prompt versions, eval and bias results, and the git commit. `insurasst-damage-detector` versions record the YOLO weights.
+- **Approval:** `approve` refuses a version that fails the merge gate or has no bias run. It moves the `production` alias to the approved version and marks the previous one superseded; `candidate` points at the newest version.
+- **Ownership:** MLflow 3 replaced the old Staging/Production stages with aliases, so the approval status is kept in tags. This is a one-person project, so the owner and the approver are the same person: the record shows the process, not an independent review.
+
+## Continuous integration
+
+[.github/workflows/ci.yml](.github/workflows/ci.yml) runs on GitHub Actions:
+
+| Job | When | What |
+|---|---|---|
+| `checks` | every push and pull request | unit tests for the grader, the merge gate and the scenario files (standard library only, a few seconds) |
+| `eval` | pull requests that change the RAG code, prompts, scenarios or dependencies, or that carry the `eval` label | installs the app (CPU PyTorch), downloads the sample policies and checks their SHA-256, builds the index, runs the 20-turn evaluation on Gemini and **fails if fewer than 12 turns pass or any refusal fails**; the results go to the job summary and an artifact |
+| bias test | on demand (*Actions → CI → Run workflow*) | the counterfactual test, reported but not gated |
+
+The gate is a fixed bar rather than a comparison with `main`, because one model gives different answers to the same question: five Gemini runs scored 14–16. Setup, in the repository's GitHub settings:
+
+1. **Secret** `GEMINI_API_KEY` (*Settings → Secrets and variables → Actions*). Pull requests from forks don't get secrets, so their evaluation is skipped with a warning. One evaluation uses about 40 requests; on the free tier's 15 requests per minute it waits and retries.
+2. **Variables** `POLICY_URL_ALLSTATE` and `POLICY_URL_MA`: URLs serving the exact policy files (their hashes are in `eval/policies.json`). Pages in the scenarios refer to these editions, so a different file fails the check.
+3. **Branch protection** on `main`: require the status checks `checks` and `eval`.
 
 ## Deployment (Docker and Kubernetes)
 

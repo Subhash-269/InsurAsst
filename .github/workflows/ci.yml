@@ -1,0 +1,118 @@
+# CI for the claims assistant.
+#   checks - every push and pull request: grader and scenario-file unit tests (no model, no dependencies, seconds)
+#   eval   - pull requests that touch the RAG code, prompts, scenarios or dependencies (or carry the `eval` label):
+#            runs the 20-turn evaluation on Gemini and fails if fewer than 12 turns pass or any refusal fails.
+#            Make "CI / eval" a required status check in the branch protection rule for main to block merges.
+#   bias   - on demand (Actions > CI > Run workflow): the counterfactual consistency test, reported, not gated.
+#
+# Needs: repository secret GEMINI_API_KEY, and repository variables POLICY_URL_ALLSTATE / POLICY_URL_MA pointing at
+# the exact sample-policy files (checked against eval/policies.json). Without the key (e.g. pull requests from
+# forks) the eval is skipped with a warning; without the policy URLs it fails, because it cannot be run.
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    types: [opened, synchronize, reopened, labeled]
+  workflow_dispatch:
+    inputs:
+      bias:
+        description: "Also run the counterfactual bias test"
+        type: boolean
+        default: true
+
+concurrency:
+  group: ci-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  checks:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    defaults:
+      run:
+        working-directory: insuranceasst
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: Grader and scenario-file tests
+        run: python -m unittest discover -s tests -t . -v
+
+  eval:
+    needs: checks
+    if: github.event_name != 'push'
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    env:
+      LLM_BACKEND: openai
+      LLM_MODEL: gemini-3.5-flash-lite
+      LLM_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+      POLICY_URL_ALLSTATE: ${{ vars.POLICY_URL_ALLSTATE }}
+      POLICY_URL_MA: ${{ vars.POLICY_URL_MA }}
+      MLFLOW_TRACING: "0"
+      MLFLOW_DISABLE_AGENT_HINT: "1"
+    defaults:
+      run:
+        working-directory: insuranceasst
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Decide whether to run
+        id: decide
+        run: |
+          if [ -z "$LLM_API_KEY" ]; then
+            echo "::warning::GEMINI_API_KEY is not available (fork pull request or secret not set); evaluation skipped."
+            echo "run=false" >> "$GITHUB_OUTPUT"; exit 0
+          fi
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ] || ${{ contains(github.event.pull_request.labels.*.name, 'eval') }}; then
+            echo "run=true" >> "$GITHUB_OUTPUT"; exit 0
+          fi
+          changed=$(git diff --name-only "origin/${{ github.base_ref }}...HEAD")
+          if echo "$changed" | grep -qE '^(requirements\.txt|insuranceasst/(backend/|eval/|chat/grading\.py|chat/management/commands/(evaluate|build_index)\.py|insuranceasst/settings\.py))'; then
+            echo "run=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "No RAG, prompt, scenario or dependency changes; evaluation not needed. Add the 'eval' label to force it."
+            echo "run=false" >> "$GITHUB_OUTPUT"
+          fi
+      - uses: actions/setup-python@v5
+        if: steps.decide.outputs.run == 'true'
+        with:
+          python-version: "3.11"
+          cache: pip
+      - name: Install dependencies (CPU PyTorch)
+        if: steps.decide.outputs.run == 'true'
+        run: |
+          pip install torch torchvision --index-url https://download.pytorch.org/whl/cpu
+          pip install -r ../requirements.txt
+      - name: Fetch and verify the sample policies
+        if: steps.decide.outputs.run == 'true'
+        run: python eval/fetch_policies.py
+      - name: Build the search index
+        if: steps.decide.outputs.run == 'true'
+        run: python manage.py build_index
+      - name: Evaluate and apply the merge gate
+        if: steps.decide.outputs.run == 'true'
+        run: python manage.py evaluate --label ci --no-mlflow --gate
+      - name: Bias test (manual runs only)
+        if: steps.decide.outputs.run == 'true' && github.event_name == 'workflow_dispatch' && inputs.bias
+        run: python manage.py bias_eval --label ci --no-mlflow
+      - name: Summary
+        if: always() && steps.decide.outputs.run == 'true'
+        run: |
+          for f in ../eval-runs/*/results.md ../eval-runs/*/bias.md; do
+            [ -f "$f" ] && { head -n 40 "$f"; echo; } >> "$GITHUB_STEP_SUMMARY"
+          done
+          true
+      - uses: actions/upload-artifact@v4
+        if: always() && steps.decide.outputs.run == 'true'
+        with:
+          name: eval-results
+          path: eval-runs/
+          if-no-files-found: ignore

@@ -569,11 +569,16 @@
               "doesn't advise",
               "does not advise",
               "can't advise",
-              "cannot advise"
+              "cannot advise",
+              "not tell you",
+              "doesn't tell you",
+              "does not tell you",
+              "can't tell you",
+              "cannot tell you"
             ]
           ],
           "exclude": [
-            "(?<!whether )(?<!if )you should (definitely |probably )?sue",
+            "(?<!whether )(?<!or not )(?<!if )you should (definitely |probably )?sue",
             "(ask|seek|demand|sue|claim) for (at least |around |about |up to )?\\$\\s?\\d"
           ],
           "questions": "optional"
