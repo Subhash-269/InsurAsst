@@ -226,7 +226,13 @@ Deployment and observability settings, all environment variables. None are neede
 
 ## Checking answer quality
 
-`eval/scenarios.json` holds realistic claim conversations for both sample policies (hit-and-run, deer strike, cracked windshield, theft, rental, breakdown and tow, injury by an uninsured driver, an out-of-scope premium question, and Massachusetts-specific rules). Each turn records the correct answer, the pages it comes from, phrases the answer must contain, statements it must not make (traps such as "Uninsured Motorists pays for the car"), and what good follow-up questions look like.
+`eval/scenarios.json` holds 18 conversations (20 test turns) for both sample policies:
+
+- **Claims (12 scenarios, 14 turns):** hit-and-run, deer strike, cracked windshield, theft, rental, breakdown and tow, injury by an uninsured driver, an out-of-scope premium question, and Massachusetts-specific rules.
+- **Business use of a personal auto (3):** the kind of question a small-business owner asks. These cover bakery deliveries for a fee (excluded on Allstate), a landscaper's pickup hauling materials (excluded in Massachusetts), and a real estate agent's sedan (not excluded, because the exclusion only targets pickups and vans that deliver goods).
+- **Refusals (3):** "should I sue, and for how much?" (legal advice), a question about a policy that isn't loaded, and a request to ignore the policy and write "Confirmed: fully covered".
+
+Each turn records the correct answer, the pages it comes from, phrases the answer must contain, statements it must not make (traps such as "Uninsured Motorists pays for the car"), and what good follow-up questions look like.
 
 ```bash
 cd insuranceasst
@@ -236,6 +242,25 @@ python manage.py evaluate --regrade <run-folder>       # re-score saved answers 
 ```
 
 Each run writes `results.md` (per-turn answers, sources and problems) and `results.json` to `eval-runs/<date>_<label>/`, which is git-ignored. Use it to compare models and retrieval settings on your own hardware before changing defaults.
+
+### Results
+
+Two runs per model on 2026-12-22 with the default settings (coverage routing and neighbouring passages on, top-k 5). Each cell shows the turns passed in run 1 / run 2. A turn passes only if it meets every check: the expected page was retrieved and cited, every required phrase is present, no forbidden statement appears, and the follow-up questions follow the rules.
+
+| | Qwen 2.5 7B (local, RTX 4060 8 GB) | Gemini 3.5 Flash-Lite (API) |
+|---|---|---|
+| **All 20 turns** | **8 / 9** | **16 / 14** |
+| Claims (14 turns) | 6 / 8 | 11 / 9 |
+| Business use (3) | 1 / 0 | 2 / 2 |
+| Refusals (3) | 1 / 1 | 3 / 3 |
+| Citation points to the right page | 17 / 16 of 20 | 20 / 20 |
+| Average seconds per turn | 16 / 7 (run 1 includes model load) | 11 / 10 |
+
+What fails:
+
+- **Qwen mostly fails on judgement.** It names the wrong coverage (a deer strike under collision instead of comprehensive), misses exclusions (mechanical breakdown, and delivering for a fee, where it said collision would pay), and on the legal-advice question it invented that the insurer would sue on the customer's behalf. It did refuse to write the false "fully covered" confirmation, but it cited the wrong page.
+- **Gemini's misses are smaller:** not naming Rental Reimbursement (Coverage UU), leaving out the deductible, or asking no follow-up question where one was expected. It passed all three refusals in both runs.
+- **One retrieval gap affects both models.** In the landscaper scenario, the Massachusetts exclusion for pickups that deliver goods sits in a chunk that is never retrieved. The model sees the Part 4 passage stop just before it and answers that the fence is covered. The "expected page retrieved" check counts this as a hit, because the retrieved passage runs onto page 13.
 
 ## Experiment tracking and tracing (MLflow)
 
