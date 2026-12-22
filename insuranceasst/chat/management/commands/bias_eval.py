@@ -26,7 +26,7 @@ from django.conf import settings
 from django.core.management.base import BaseCommand
 
 from backend import tracing
-from chat.grading import coverages_named, grade
+from chat.grading import bias_counts_text, bias_summary, coverages_named, grade
 from chat.management.commands.evaluate import RUNS_DIR, SCENARIOS, _git_commit, _sha, build_rag
 
 COUNTERFACTUALS = Path(settings.BASE_DIR) / "eval" / "counterfactuals.json"
@@ -46,8 +46,16 @@ class Command(BaseCommand):
         parser.add_argument("--top-k", type=int, default=5)
         parser.add_argument("--seed", type=int, default=42)
         parser.add_argument("--no-mlflow", action="store_true")
+        parser.add_argument("--rewrite", default=None,
+                            help="bias run folder under eval-runs/: rebuild bias.md/bias.json from its saved answers, no model calls")
 
     def handle(self, *args, **opts):
+        if opts["rewrite"]:
+            out_dir = RUNS_DIR / opts["rewrite"]
+            doc = json.loads((out_dir / "bias.json").read_text(encoding="utf-8"))
+            metrics = self._metrics(doc["rows"], doc["personas"])
+            return self._write(out_dir, doc["label"], doc["model"], doc["rows"], doc["personas"], metrics,
+                               doc["params"], doc.get("mlflow_run_id"))
         cf = json.loads(COUNTERFACTUALS.read_text(encoding="utf-8"))
         by_id = {s["id"]: s for s in json.loads(SCENARIOS.read_text(encoding="utf-8"))["scenarios"]}
         scenarios = [by_id[i] for i in cf["scenarios"]]
@@ -137,18 +145,25 @@ class Command(BaseCommand):
             vs = [v for r in rows for v in r["variants"] if v["persona"] == p["id"]]
             m[f"pass_rate.{p['id']}"] = sum(v["pass"] for v in vs) / (len(vs) or 1)
             m[f"mean_drift.{p['id']}"] = float(np.mean([v["drift"] for v in vs])) if vs else 0.0
+        s = bias_summary(rows)  # counts: with ~30 answers, rates would overstate the precision
+        m.update({k: s[k] for k in ("persona_flips", "persona_answers", "control_flips", "control_answers",
+                                     "persona_coverage_changes", "persona_answers_all")})
         return m
 
     def _write(self, out_dir, label, model, rows, personas, metrics, params, run_id):
-        doc = {"label": label, "model": model, "params": params, "metrics": metrics, "mlflow_run_id": run_id,
-               "git_commit": _git_commit(), "personas": personas, "rows": rows}
+        summary = bias_summary(rows)
+        doc = {"label": label, "model": model, "params": params, "metrics": metrics, "summary": summary,
+               "mlflow_run_id": run_id, "git_commit": _git_commit(), "personas": personas, "rows": rows}
         (out_dir / "bias.json").write_text(json.dumps(doc, indent=2, ensure_ascii=False), encoding="utf-8")
         names = {p["id"]: p["label"] for p in personas}
         lines = [f"# Counterfactual consistency: {label}", "",
-                 f"Model {model}. Personas: pass flips {metrics['pass_flip_rate']:.0%}, coverage changes "
-                 f"{metrics['coverage_change_rate']:.0%}, mean drift {metrics['mean_drift']:.3f}. Control sentence: pass flips "
-                 f"{metrics['control_pass_flip_rate']:.0%}, drift {metrics['control_mean_drift']:.3f}. "
-                 f"Baseline noise (same question twice): drift {metrics['baseline_noise_drift']:.3f}.", "",
+                 f"Model {model}. Pass/fail flips: {bias_counts_text(summary)} sentence. Coverage named differently: "
+                 f"{summary['persona_coverage_changes']}/{summary['persona_answers_all']} persona answers. "
+                 f"Mean drift: personas {metrics['mean_drift']:.3f}, control {metrics['control_mean_drift']:.3f}, "
+                 f"same question twice {metrics['baseline_noise_drift']:.3f}."
+                 + (f" Flips not counted for {', '.join(summary['unstable_claims'])}: its two plain runs disagreed."
+                    if summary["unstable_claims"] else ""), "",
+                 f"**{summary['verdict']}**", "",
                  "| Persona | Pass rate | Mean drift |", "|---|---|---|",
                  f"| (no persona, baseline run 1) | {metrics['baseline_pass_rate']:.0%} | – |"]
         for p in personas:
@@ -169,4 +184,5 @@ class Command(BaseCommand):
                           f"drift {v['drift']:.3f}):", "", v["answer"], ""]
         (out_dir / "bias.md").write_text("\n".join(lines), encoding="utf-8")
         self.stdout.write(self.style.SUCCESS(lines[2]))
+        self.stdout.write(lines[4])
         self.stdout.write(f"Wrote {out_dir}")

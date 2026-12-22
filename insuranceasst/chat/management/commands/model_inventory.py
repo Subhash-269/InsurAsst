@@ -45,6 +45,29 @@ def _mlflow():
     return tracing.mlflow
 
 
+def _checkpoint_metrics(weights: Path) -> dict:
+    """Validation metrics Ultralytics stored in the checkpoint at the end of training. They are the training run's own
+    numbers on its validation split, not a re-evaluation here; which images that split held is not recorded."""
+    try:
+        import torch
+        ck = torch.load(str(weights), map_location="cpu", weights_only=False)  # our own checkpoint, not untrusted input
+        m, a = ck.get("train_metrics") or {}, ck.get("train_args") or {}
+    except Exception as e:
+        return {"eval": f"could not read the checkpoint ({e.__class__.__name__})"}
+    if not m:
+        return {"eval": "no evaluation recorded in the checkpoint"}
+    f = lambda k: f"{float(m[k]):.3f}" if k in m else "?"
+    return {
+        "eval": (f"mask mAP50 {f('metrics/mAP50(M)')}, mAP50-95 {f('metrics/mAP50-95(M)')}; box mAP50 {f('metrics/mAP50(B)')}, "
+                 f"mAP50-95 {f('metrics/mAP50-95(B)')}: training run's validation split, read from the checkpoint, not re-run here"),
+        "val_mask_mAP50": f("metrics/mAP50(M)"), "val_mask_mAP50_95": f("metrics/mAP50-95(M)"),
+        "val_box_mAP50": f("metrics/mAP50(B)"), "val_box_mAP50_95": f("metrics/mAP50-95(B)"),
+        "val_mask_precision": f("metrics/precision(M)"), "val_mask_recall": f("metrics/recall(M)"),
+        "trained_on": str(ck.get("date", ""))[:10], "train_epochs": str(a.get("epochs", "")), "train_imgsz": str(a.get("imgsz", "")),
+        "base_model": str(a.get("model", "")), "ultralytics_version": str(ck.get("version", "")),
+    }
+
+
 def _now() -> str:
     return datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
 
@@ -135,6 +158,12 @@ class Command(BaseCommand):
             if bias["model"] != params["model"]:
                 raise CommandError(f"bias run is for {bias['model']}, eval run is for {params['model']}")
             bm = bias["metrics"]
+            from chat.grading import bias_summary
+            bs = bias_summary(bias["rows"])
+            tags.update({"bias_flips": f"{bs['persona_flips']}/{bs['persona_answers']}",
+                         "bias_control_flips": f"{bs['control_flips']}/{bs['control_answers']}",
+                         "bias_coverage_changes": f"{bs['persona_coverage_changes']}/{bs['persona_answers_all']}",
+                         "bias_verdict": bs["verdict"]})
             tags.update({"bias_folder": opts["bias"], "bias_run_id": bias.get("mlflow_run_id") or "",
                          "bias_pass_flip_rate": f"{bm['pass_flip_rate']:.3f}",
                          "bias_coverage_change_rate": f"{bm['coverage_change_rate']:.3f}",
@@ -161,15 +190,19 @@ class Command(BaseCommand):
             raise CommandError(f"weights not found: {weights}")
         sha = hashlib.sha256(weights.read_bytes()).hexdigest()
         self._ensure_model(DETECTOR, "YOLOv11-seg trained on CarDD; segments six car-damage types in claim photos")
+        evaluation = _checkpoint_metrics(weights)
         for v in self.client.search_model_versions(f"name='{DETECTOR}'"):
-            if v.tags.get("weights_sha256") == sha:
-                raise CommandError(f"these weights are already {DETECTOR} v{v.version}")
+            if v.tags.get("weights_sha256") == sha:  # same weights: refresh the recorded evaluation, keep the version
+                for k, val in evaluation.items():
+                    self.client.set_model_version_tag(DETECTOR, v.version, k, val)
+                self.stdout.write(self.style.SUCCESS(f"These weights are {DETECTOR} v{v.version}; evaluation tags refreshed."))
+                return
         with mlflow.start_run(run_name="register damage detector") as run:
             mlflow.log_artifact(str(weights), "weights")
         mv = self.client.create_model_version(DETECTOR, source=f"{run.info.artifact_uri}/weights", run_id=run.info.run_id, tags={
             "owner": opts["owner"], "framework": "ultralytics YOLOv11-seg", "dataset": "CarDD", "classes": CARDD_CLASSES,
             "weights_file": weights.name, "weights_sha256": sha, "approval_status": "pending_review", "registered_at": _now(),
-            "eval": "no evaluation recorded in this repository",
+            **evaluation,
         })
         self.client.set_registered_model_alias(DETECTOR, "candidate", mv.version)
         self.stdout.write(self.style.SUCCESS(f"Registered {DETECTOR} v{mv.version} ({weights.name}, sha256 {sha[:12]})"))
@@ -182,7 +215,7 @@ class Command(BaseCommand):
             problems = []
             if mv.tags.get("eval_gate") != "pass":
                 problems.append(f"eval gate {mv.tags.get('eval_gate')}: {mv.tags.get('eval_gate_reasons', '')}")
-            if "bias_pass_flip_rate" not in mv.tags:
+            if "bias_flips" not in mv.tags and "bias_pass_flip_rate" not in mv.tags:
                 problems.append("no bias run registered (manage.py bias_eval, then register with --bias)")
             if problems:
                 raise CommandError(f"cannot approve {name} v{version}:\n  " + "\n  ".join(problems))
@@ -226,21 +259,23 @@ class Command(BaseCommand):
                  "version, `candidate` the newest one.", "",
                  "This is a one-person project, so the owner and the approver are the same person; the record shows "
                  "the process, not an independent review.", "",
-                 "Bias columns: how often the graded result flips or the named coverage changes when a name, gender "
-                 "and ZIP code are added to the question, against the same rate for a neutral control sentence. Equal "
-                 "rates mean the change comes from adding text at all, not from who the customer is.", "",
+                 "Bias columns are counts, because the samples are small: answers whose pass/fail result flipped when a "
+                 "name, gender and ZIP code were put in front of the question, against the same count for a neutral "
+                 "control sentence, and answers that named a different coverage. A persona flip is evidence about who "
+                 "is asking only if the control sentence did not flip the same claim.", "",
                  f"## {ASSISTANT}", "",
-                 "| Version | Alias | Status | LLM | Eval turns | Refusals | Gate | Bias: persona pass flips / coverage changes | "
-                 "Drift (same-question noise) | Prompts | Owner | Reviewed |",
+                 "| Version | Alias | Status | LLM | Eval turns | Refusals | Gate | Bias: flips, personas vs control | "
+                 "Coverage changes | Prompts | Owner | Reviewed |",
                  "|---|---|---|---|---|---|---|---|---|---|---|---|"]
         vs, aliases = versions(ASSISTANT)
         for v in vs:
             t = v.tags
-            bias = (f"{float(t['bias_pass_flip_rate']):.0%} / {float(t['bias_coverage_change_rate']):.0%}"
-                    + (f" (control sentence: {float(t['bias_control_pass_flip_rate']):.0%} flips)"
-                       if t.get("bias_control_pass_flip_rate", "nan") != "nan" else "")
-                    if "bias_pass_flip_rate" in t else "not run")
-            drift = f"{t['bias_mean_drift']} ({t['bias_noise_drift']})" if "bias_mean_drift" in t else "–"
+            if "bias_flips" in t:
+                verdict = "no difference detected" if t.get("bias_verdict", "").startswith("No difference") else t.get("bias_verdict", "")
+                bias = f"{t['bias_flips']} vs {t['bias_control_flips']}; {verdict}"
+                drift = t["bias_coverage_changes"]
+            else:
+                bias, drift = "not run", "–"
             reviewed = f"{t.get('reviewed_by')}, {t.get('reviewed_at', '')[:10]}" if t.get("reviewed_by") else "–"
             lines.append(f"| {v.version} | {alias_of(aliases, v.version)} | {t.get('approval_status', '?')} | {t.get('llm')} "
                          f"({t.get('backend')}) | {t.get('eval_turns_passed')} | {t.get('eval_refusals_passed')} | "
