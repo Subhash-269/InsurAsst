@@ -1,0 +1,15 @@
+{
+  "_about": "The sample policies the test set was written against. Pages in scenarios.json are pages of exactly these files, so CI checks the SHA-256 before using a download. URLs come from the GitHub repository variables named in url_var (Settings > Secrets and variables > Actions > Variables).",
+  "policies": [
+    {
+      "file": "Allstate.pdf",
+      "sha256": "6dcf0cc200a35e84d1c1e2f4ba100ddf85fb5ff6bf13ec515785f05710de86b4",
+      "url_var": "POLICY_URL_ALLSTATE"
+    },
+    {
+      "file": "MassachusettsAutomobilePolicy.pdf",
+      "sha256": "b9c47dc9b4e20e2cbb5533f3e5763763a90fc6490d9f2682e997a7024690979d",
+      "url_var": "POLICY_URL_MA"
+    }
+  ]
+}
