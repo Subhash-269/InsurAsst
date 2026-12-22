@@ -80,11 +80,27 @@ class OpenAICompatLLM(LocalLLM):
         # the SDK requires a non-empty key even for endpoints that don't check one
         self.client = OpenAI(base_url=base_url, api_key=api_key or "not-needed", timeout=timeout, max_retries=2)
 
+    # batch jobs (evaluate, bias_eval, CI) set this so a per-minute quota error (HTTP 429) waits and retries;
+    # the web app keeps 0 so a user is never left waiting a minute
+    rate_limit_retries = 0
+
     @trace("openai_compat.chat", "CHAT_MODEL")
     def chat(self, messages: Messages, max_new_tokens: int = 256) -> str:
-        resp = self.client.chat.completions.create(
-            model=self.model, messages=messages, temperature=0.2, top_p=0.95, max_tokens=max_new_tokens,
-        )
+        import time
+        from openai import RateLimitError
+        for attempt in range(self.rate_limit_retries + 1):
+            try:
+                resp = self.client.chat.completions.create(
+                    model=self.model, messages=messages, temperature=0.2, top_p=0.95, max_tokens=max_new_tokens,
+                )
+                break
+            except RateLimitError as e:
+                if attempt == self.rate_limit_retries:
+                    raise
+                m = re.search(r"retry in (\d+(?:\.\d+)?)s", str(e))
+                wait = min(float(m.group(1)) + 1 if m else 30.0, 90.0)
+                print(f"[WARN] rate limited; retrying in {wait:.0f}s ({attempt + 1}/{self.rate_limit_retries})")
+                time.sleep(wait)
         return (resp.choices[0].message.content or "").strip() if resp.choices else ""
 
     @trace("openai_compat.stream_chat", "CHAT_MODEL")
