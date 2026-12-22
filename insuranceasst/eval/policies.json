@@ -1,5 +1,5 @@
 {
-  "_about": "The sample policies the test set was written against. Pages in scenarios.json are pages of exactly these files, so CI checks the SHA-256 before using a download. URLs come from the GitHub repository variables named in url_var (Settings > Secrets and variables > Actions > Variables).",
+  "_about": "The sample policies the test set was written against, committed in insuranceasst/data/. Pages in scenarios.json are pages of exactly these files, so eval/fetch_policies.py checks the SHA-256 before an evaluation uses them. If a file is missing, it is downloaded from the URL in the environment variable named in url_var (in CI: a repository variable).",
   "policies": [
     {
       "file": "Allstate.pdf",
