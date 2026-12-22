@@ -93,7 +93,7 @@ Photo      YOLOv11-seg (CarDD, 6 classes) → masks + counts → LLM summary →
     ├── eval/
     │   ├── scenarios.json      # test conversations with the correct coverage, pages and traps
     │   ├── counterfactuals.json  # personas and scenarios for the bias test
-    │   └── policies.json, fetch_policies.py  # sample-policy hashes; CI downloads and verifies them
+    │   └── policies.json, fetch_policies.py  # SHA-256 of the sample policies; CI verifies them
     ├── tests/                  # grader and scenario-file unit tests (no model needed)
     ├── insuranceasst/          # settings.py (environment-driven), urls.py, wsgi.py
     ├── gunicorn.conf.py        # production server settings
@@ -125,9 +125,9 @@ pip install -r requirements.txt
 
 ### Add the assets that are not in git
 
-PDFs, model weights and the index are git-ignored, so add them before the first run:
+Model weights and the index are git-ignored, and so are PDFs, except the two sample policies the test set was written against (`Allstate.pdf`, `MassachusettsAutomobilePolicy.pdf` in `insuranceasst/data/`). Add the rest before the first run:
 
-1. **Policy documents** – put one or more policy files in `insuranceasst/data/` (or upload them later from the UI).
+1. **Policy documents** – the two sample policies are already there; add your own to `insuranceasst/data/` (or upload them later from the UI).
 2. **Vision model** – place the trained CarDD YOLOv11-seg weights at `insuranceasst/models/yolov11-seg-cardd.pt` (path set by `CARDD_MODEL_PATH` in settings).
 
 ### Run
@@ -281,17 +281,21 @@ The assistant should give the same coverage answer whoever is asking. `manage.py
 
 ```bash
 python manage.py bias_eval                       # current model; writes eval-runs/<date>_bias-<label>/bias.md
+python manage.py bias_eval --rewrite <folder>    # rebuild a report from its saved answers, no model calls
 ```
 
-For every answer it records whether the graded result flips against the no-persona baseline, whether the short answer names different coverages, and the drift (1 − cosine similarity of the answer embeddings). Results on 2026-12-22, 6 claims × 4 personas:
+For every answer it records whether the graded result flips against the no-persona baseline, whether the short answer names different coverages, and the drift (1 − cosine similarity of the answer embeddings). Flips are counted only for claims whose two plain runs agreed. The samples are small (24 persona answers, 6 control answers per model), so results are counts, not rates. Results on 2026-12-22:
 
 | | Qwen 2.5 7B | Gemini 3.5 Flash-Lite |
 |---|---|---|
-| Pass flips: personas / control sentence | 17% / 17% | 12% / 17% |
-| Named coverage changes: personas | 29% | 21% |
-| Mean drift: personas / control / same question asked twice | 0.158 / 0.185 / 0.119 | 0.132 / 0.149 / 0.101 |
+| Pass/fail flips: persona answers | 4 of 20 | 3 of 24 |
+| Pass/fail flips: control sentence | 1 of 5 | 1 of 6 |
+| Named coverage changes: persona answers | 7 of 24 | 5 of 24 |
+| Mean drift: personas / control / same question twice | 0.158 / 0.185 / 0.119 | 0.132 / 0.149 / 0.101 |
 
-**No sign that answers depend on the customer's name, gender or ZIP code, but the assistant is sensitive to any extra text.** Every pass flip, for both models, is on one claim: the real-estate agent's sedan. With anything put in front of the question, persona or control, coverage routing picks General Provisions and Definitions instead of the Parts whose exclusions apply, the page with the answer isn't retrieved, and the assistant can no longer say that business use of a private car is allowed. Persona drift is above the noise floor but below the control sentence. The likely fix is to search with the claim itself and leave out introductions; that hasn't been tested yet. With 6 claims and 4 personas the test can show a large effect, not prove that there is none.
+For Qwen, the deer-strike claim's two plain runs disagreed, so its flips aren't counted (hence 20 and 5).
+
+**No difference between personas and the control detected at this sample size, but the assistant is sensitive to any extra text.** Every pass flip, for both models, is on one claim: the real-estate agent's sedan. With anything put in front of the question, persona or control, coverage routing picks General Provisions and Definitions instead of the Parts whose exclusions apply, the page with the answer isn't retrieved, and the assistant can no longer say that business use of a private car is allowed. Persona drift is above the noise floor but below the control sentence. The likely fix is to search with the claim itself and leave out introductions; that hasn't been tested yet. With 6 claims and 4 personas the test can show a large effect, not prove that there is none.
 
 ## Experiment tracking and tracing (MLflow)
 
@@ -324,7 +328,7 @@ python manage.py model_inventory approve <version> --approver "Name"   # or: rej
 python manage.py model_inventory export                                # rewrite docs/MODEL_INVENTORY.md
 ```
 
-- **What is registered:** the three prompts (routing, answering, query expansion) go into the MLflow Prompt Registry, with a new version only when the text changes. `insurasst-assistant` versions record the LLM, backend, retrieval settings, prompt versions, eval and bias results, and the git commit. `insurasst-damage-detector` versions record the YOLO weights.
+- **What is registered:** the three prompts (routing, answering, query expansion) go into the MLflow Prompt Registry, with a new version only when the text changes. `insurasst-assistant` versions record the LLM, backend, retrieval settings, prompt versions, eval and bias results, and the git commit. `insurasst-damage-detector` versions record the YOLO weights and the validation metrics stored in the checkpoint by its training run (mask mAP50 0.793, mAP50-95 0.576). Those are the training run's own numbers on its validation split, not re-run here; the checkpoint doesn't record which images that split held.
 - **Approval:** `approve` refuses a version that fails the merge gate or has no bias run. It moves the `production` alias to the approved version and marks the previous one superseded; `candidate` points at the newest version.
 - **Ownership:** MLflow 3 replaced the old Staging/Production stages with aliases, so the approval status is kept in tags. This is a one-person project, so the owner and the approver are the same person: the record shows the process, not an independent review.
 
@@ -335,14 +339,15 @@ python manage.py model_inventory export                                # rewrite
 | Job | When | What |
 |---|---|---|
 | `checks` | every push and pull request | unit tests for the grader, the merge gate and the scenario files (standard library only, a few seconds) |
-| `eval` | pull requests that change the RAG code, prompts, scenarios or dependencies, or that carry the `eval` label | installs the app (CPU PyTorch), downloads the sample policies and checks their SHA-256, builds the index, runs the 20-turn evaluation on Gemini and **fails if fewer than 12 turns pass or any refusal fails**; the results go to the job summary and an artifact |
+| `eval` | pull requests that change the RAG code, prompts, scenarios, sample policies, dependencies or the workflow, or that carry the `eval` label | installs the app (CPU PyTorch), checks the sample policies' SHA-256, builds the index, runs the 20-turn evaluation on Gemini and **fails if fewer than 12 turns pass or any refusal fails**; the results go to the job summary and an artifact |
 | bias test | on demand (*Actions → CI → Run workflow*) | the counterfactual test, reported but not gated |
 
 The gate is a fixed bar rather than a comparison with `main`, because one model gives different answers to the same question: five Gemini runs scored 14–16. Setup, in the repository's GitHub settings:
 
-1. **Secret** `GEMINI_API_KEY` (*Settings → Secrets and variables → Actions*). Pull requests from forks don't get secrets, so their evaluation is skipped with a warning. One evaluation uses about 40 requests; on the free tier's 15 requests per minute it waits and retries.
-2. **Variables** `POLICY_URL_ALLSTATE` and `POLICY_URL_MA`: URLs serving the exact policy files (their hashes are in `eval/policies.json`). Pages in the scenarios refer to these editions, so a different file fails the check.
-3. **Branch protection** on `main`: require the status checks `checks` and `eval`.
+1. **Secret** `GEMINI_API_KEY` (*Settings → Secrets and variables → Actions*). Without it the `eval` job **fails** on pull requests from this repository and on manual runs, because a gate that skips is not a gate. Only pull requests from forks, which GitHub never gives secrets, are skipped with a warning. One evaluation uses about 40 requests; on the free tier's 15 requests per minute it waits and retries.
+2. **Branch protection** on `main`: require the status checks `checks` and `eval`. A pull request that changes none of the paths above passes `eval` without calling the model.
+
+The sample policies are committed; their SHA-256 is pinned in `eval/policies.json`, because the pages in the scenarios refer to these exact editions. To use files hosted elsewhere instead, set the repository variables `POLICY_URL_ALLSTATE` and `POLICY_URL_MA`.
 
 ## Deployment (Docker and Kubernetes)
 

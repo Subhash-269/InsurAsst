@@ -1,5 +1,5 @@
 """
-Put the sample policies into data/ for an evaluation run (used by CI). A file already in data/ with the right
+Check the sample policies in data/ before an evaluation run (used by CI). A file already in data/ with the right
 SHA-256 is kept; otherwise it is downloaded from the URL in its environment variable (see eval/policies.json).
 
     python eval/fetch_policies.py            # from the insuranceasst/ folder

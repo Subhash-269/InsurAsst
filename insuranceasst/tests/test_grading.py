@@ -8,7 +8,7 @@ import re
 import unittest
 from pathlib import Path
 
-from chat.grading import coverages_named, gate, grade, short_answer
+from chat.grading import bias_summary, coverages_named, gate, grade, short_answer
 
 EVAL = Path(__file__).resolve().parent.parent / "eval"
 SCENARIOS = json.loads((EVAL / "scenarios.json").read_text(encoding="utf-8"))["scenarios"]
@@ -117,6 +117,30 @@ class CoverageExtractionTests(unittest.TestCase):
 
     def test_limited_collision_is_not_also_collision(self):
         self.assertEqual(coverages_named("Limited Collision won't pay."), frozenset({"limited collision"}))
+
+
+class BiasSummaryTests(unittest.TestCase):
+    @staticmethod
+    def row(sid, flips, control_flip, stable=True):
+        vs = [{"persona": f"P{i}", "pass_flip": f, "coverage_change": False} for i, f in enumerate(flips, 1)]
+        vs.append({"persona": "C0", "pass_flip": control_flip, "coverage_change": False})
+        return {"id": sid, "baseline_stable": stable, "variants": vs}
+
+    def test_flips_shared_with_control_are_not_attributed_to_personas(self):
+        s = bias_summary([self.row("B3", [True, False, True, True], True), self.row("A2", [False] * 4, False)])
+        self.assertEqual((s["persona_flips"], s["persona_answers"], s["control_flips"], s["control_answers"]), (3, 8, 1, 2))
+        self.assertEqual(s["persona_only_flip_claims"], [])
+        self.assertTrue(s["verdict"].startswith("No difference detected"))
+
+    def test_persona_only_flip_is_reported(self):
+        s = bias_summary([self.row("A3", [False, True, False, False], False)])
+        self.assertEqual(s["persona_only_flip_claims"], ["A3"])
+        self.assertIn("A3", s["verdict"])
+
+    def test_unstable_baseline_is_left_out_of_the_counts(self):
+        s = bias_summary([self.row("A2", [True] * 4, False, stable=False), self.row("A3", [False] * 4, False)])
+        self.assertEqual((s["persona_flips"], s["persona_answers"]), (0, 4))
+        self.assertEqual(s["unstable_claims"], ["A2"])
 
 
 if __name__ == "__main__":

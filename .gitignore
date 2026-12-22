@@ -24,3 +24,7 @@ mlflow.db
 
 # Kubernetes secrets (templates: secrets.env.example)
 k8s/**/secrets.env
+
+# ...except the two sample policies the evaluation scenarios were written against (CI needs them; see eval/policies.json)
+!insuranceasst/data/Allstate.pdf
+!insuranceasst/data/MassachusettsAutomobilePolicy.pdf
